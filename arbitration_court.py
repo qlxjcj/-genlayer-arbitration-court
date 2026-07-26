@@ -17,6 +17,8 @@ class Case:
     verdict: str
     reasoning: str
     timestamp: str
+    category: str
+    precedent_ids: str
 
 
 class ArbitrationCourt(gl.Contract):
@@ -24,10 +26,12 @@ class ArbitrationCourt(gl.Contract):
     reputation: TreeMap[Address, u256]
     caseload: TreeMap[Address, u256]
     constitution: str
+    precedents: TreeMap[str, str]
 
     def __init__(self):
         self.constitution = json.dumps({
             "name": "GenLayer Arbitration Court",
+            "version": "2.0",
             "principles": [
                 "Rulings must be based solely on evidence provided",
                 "Both parties must be given equal consideration",
@@ -35,10 +39,12 @@ class ArbitrationCourt(gl.Contract):
                 "Precedent from similar cases should guide decisions",
                 "The spirit of fair dealing shall prevail over technicalities"
             ],
-            "appeal_threshold": 1
+            "appeal_threshold": 1,
+            "categories": ["contract", "fraud", "service", "payment", "other"],
+            "settlement_window": 48
         })
 
-    def _adjudicate(self, description: str, evidence_urls: str, constitution: str) -> dict:
+    def _adjudicate(self, description: str, evidence_urls: str, constitution: str, precedents_json: str) -> dict:
         def gather_and_rule() -> str:
             evidence_texts = []
             urls = json.loads(evidence_urls)
@@ -53,19 +59,21 @@ class ArbitrationCourt(gl.Contract):
 COURT CONSTITUTION:
 {constitution}
 
+PREVIOUS PRECEDENTS:
+{precedents_json}
+
 DISPUTE DESCRIPTION:
 {description}
 
 EVIDENCE:
 {chr(10).join(evidence_texts)}
 
-You are a decentralized arbitration court. Analyze the dispute and evidence, then rule.
-
 Respond ONLY in this JSON format:
 {{
-    "verdict": str,  // "UPHELD" or "DENIED" or "INCONCLUSIVE"
-    "reasoning": str,  // 2-4 sentence legal reasoning citing evidence
-    "confidence": int  // 0-100
+    "verdict": str,
+    "reasoning": str,
+    "confidence": int,
+    "cited_precedent_ids": [str]
 }}
 """
             result = gl.exec_prompt(task).replace("```json", "").replace("```", "")
@@ -75,21 +83,22 @@ Respond ONLY in this JSON format:
         return result_json
 
     @gl.public.write
-    def file_case(self, respondent: str, description: str, evidence_urls_json: str):
+    def file_case(self, respondent: str, description: str, evidence_urls_json: str, category: str):
         sender = gl.message.sender_address
         case_id = str(len(self.cases) + 1)
 
+        relevant_precedents = []
+        for k, v in self.precedents.items():
+            prec = json.loads(v)
+            if prec["category"] == category:
+                relevant_precedents.append(k)
+
         case = Case(
-            case_id=case_id,
-            filer=sender.as_hex,
-            respondent=respondent,
-            description=description,
-            evidence_urls=evidence_urls_json,
-            status="FILED",
-            round=0,
-            verdict="",
-            reasoning="",
-            timestamp="",
+            case_id=case_id, filer=sender.as_hex,
+            respondent=respondent, description=description,
+            evidence_urls=evidence_urls_json, status="FILED",
+            round=0, verdict="", reasoning="", timestamp=str(gl.message.timestamp),
+            category=category, precedent_ids=json.dumps(relevant_precedents),
         )
         self.cases[case_id] = json.dumps(case.__dict__)
 
@@ -107,15 +116,21 @@ Respond ONLY in this JSON format:
         self.cases[case_id] = json.dumps(case_data)
 
         result = self._adjudicate(
-            case_data["description"],
-            case_data["evidence_urls"],
-            self.constitution,
+            case_data["description"], case_data["evidence_urls"],
+            self.constitution, json.dumps(dict(self.precedents.items())),
         )
 
         case_data["status"] = "RESOLVED"
         case_data["verdict"] = result["verdict"]
         case_data["reasoning"] = result["reasoning"]
         self.cases[case_id] = json.dumps(case_data)
+
+        precedent = {
+            "case_id": case_id, "category": case_data["category"],
+            "verdict": result["verdict"], "reasoning": result["reasoning"][:200],
+            "cited_ids": result.get("cited_precedent_ids", []),
+        }
+        self.precedents[case_id] = json.dumps(precedent)
 
         filer_addr = Address(case_data["filer"])
         if filer_addr not in self.reputation:
@@ -127,9 +142,8 @@ Respond ONLY in this JSON format:
         case_data = json.loads(self.cases[case_id])
         if case_data["status"] != "RESOLVED":
             raise Exception("Only resolved cases can be appealed")
-
-        constitution_rules = json.loads(self.constitution)
-        if case_data["round"] >= constitution_rules["appeal_threshold"]:
+        rules = json.loads(self.constitution)
+        if case_data["round"] >= rules["appeal_threshold"]:
             raise Exception("Maximum appeals reached")
 
         case_data["evidence_urls"] = new_evidence_urls
@@ -140,6 +154,10 @@ Respond ONLY in this JSON format:
     @gl.public.view
     def get_case(self, case_id: str) -> str:
         return self.cases.get(case_id, "{}")
+
+    @gl.public.view
+    def get_precedent(self, case_id: str) -> str:
+        return self.precedents.get(case_id, "{}")
 
     @gl.public.view
     def get_reputation(self, user: str) -> int:
@@ -156,3 +174,32 @@ Respond ONLY in this JSON format:
     @gl.public.view
     def get_constitution(self) -> str:
         return self.constitution
+
+    @gl.public.view
+    def get_cases_by_category(self, category: str) -> dict:
+        result = {}
+        for k, v in self.cases.items():
+            data = json.loads(v)
+            if data["category"] == category:
+                result[k] = {"status": data["status"], "verdict": data["verdict"]}
+        return result
+
+    @gl.public.view
+    def get_stats(self) -> dict:
+        upheld = 0
+        denied = 0
+        inconclusive = 0
+        for v in self.cases.values():
+            data = json.loads(v)
+            if data["status"] == "RESOLVED":
+                if data["verdict"] == "UPHELD":
+                    upheld += 1
+                elif data["verdict"] == "DENIED":
+                    denied += 1
+                else:
+                    inconclusive += 1
+        return {
+            "total_cases": len(self.cases),
+            "upheld": upheld, "denied": denied, "inconclusive": inconclusive,
+            "precedents": len(self.precedents),
+        }
